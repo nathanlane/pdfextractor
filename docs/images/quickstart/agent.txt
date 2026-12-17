@@ -1,0 +1,14 @@
+You
+Inspect paper.pdf and convert it to Markdown locally. Keep
+physical page markers and skip existing output. Open the saved
+file, check the text and page marker, and report its path.
+
+$pdfextractor
+Inspect   Embedded text on both pages.
+Dry run   Pages 1–2 → paper.md. No existing output.
+Extract   Saved and opened /work/papers/paper.md.
+Verify    Found both page markers and the expected text.
+
+<!-- page: 1 -->
+
+This synthetic paper describes a local PDF extraction workflow.

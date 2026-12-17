@@ -1,0 +1,14 @@
+> pdfextractor inspect "paper.pdf"
+Inspecting paper.pdf
+paper.pdf: 2 pages, 108 characters
+> pdfextractor extract "paper.pdf"
+Extracting paper.pdf
+paper.pdf (pages 1-2): completed paper.md
+> cat paper.md
+<!-- page: 1 -->
+
+This synthetic paper describes a local PDF extraction workflow.
+
+<!-- page: 2 -->
+
+Page two records the verified Markdown result for this sample.
