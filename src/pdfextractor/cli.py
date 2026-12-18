@@ -29,6 +29,7 @@ from pdfextractor.paths import user_path
 from pdfextractor.pdf import (
     PDF_READ_ERRORS, PageSelection, format_page_ranges, inspect_pdf, preflight_pdfs,
 )
+from pdfextractor.postprocess import CleanReport, clean_markdown
 from pdfextractor.providers import discover_models
 from pdfextractor.settings import (
     PROVIDERS, Settings, SettingsError, config_directory, read_credentials, resolve_settings,
@@ -241,6 +242,63 @@ def lint(
         typer.echo(json.dumps({"results": results}))
     if any(result["status"] == "failed" for result in results):
         raise typer.Exit(1)
+
+
+@app.command()
+def clean(
+    file: Annotated[str, typer.Argument(help="One existing local UTF-8 Markdown file.")],
+    out: Annotated[str | None, typer.Option(help="Save a verified copy to a fresh path.")] = None,
+    dry_run: Annotated[bool, typer.Option(help="Preview and validate any intended destination.")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON results.")] = False,
+    non_interactive: Annotated[
+        bool, typer.Option("--non-interactive", help="Run without prompting.")
+    ] = False,
+    repair: Annotated[bool, typer.Option(help="Check word splits for source-backed repair.")] = False,
+    source: Annotated[str | None, typer.Option(help="Local source PDF for --repair.")] = None,
+) -> None:
+    """Preview Markdown normalization and optional repair or save a verified copy."""
+    try:
+        report = clean_markdown(
+            user_path(file), repair=repair, source=user_path(source) if source is not None else None,
+            out=user_path(out) if out is not None else None, dry_run=dry_run,
+        )
+    except ValueError as error:
+        typer.echo(str(error), err=True)
+        if json_output:
+            typer.echo(json.dumps({"results": [], "error": str(error)}))
+        raise typer.Exit(2) from error
+
+    if json_output:
+        typer.echo(json.dumps({"results": [asdict(report)]}))
+    else:
+        _echo_clean_report(report)
+    if report.error is not None:
+        typer.echo(report.error, err=True)
+        raise typer.Exit(1)
+
+
+def _echo_clean_report(report: CleanReport) -> None:
+    changed = "unknown" if report.changed is None else str(report.changed).lower()
+    typer.echo(
+        f"{report.input}: {report.status}, changed={changed}, "
+        f"verified={str(report.verified).lower()}, published={str(report.published).lower()}",
+    )
+    if report.destination is not None:
+        typer.echo(f"Destination: {report.destination}")
+    if report.verified:
+        typer.echo(f"Verified joins: {report.verified_joins}")
+        typer.echo("Coverage: " + ", ".join(f"{rule}={count}" for rule, count in report.coverage.items()))
+        if not report.coverage["pages_examined"]:
+            typer.echo("No page markers. Locations use original lines.")
+        if report.counts:
+            typer.echo("Counts: " + ", ".join(f"{rule}={count}" for rule, count in report.counts.items()))
+    for finding in report.findings:
+        location = f"line {finding['line']}"
+        if "page" in finding:
+            location = f"page {finding['page']}, {location}"
+        typer.echo(
+            f"{location} ({finding['area']}, {finding['count']}): {finding['reason']}",
+        )
 
 
 @app.command()
@@ -753,6 +811,7 @@ def run_command(args: list[str], *, menu: MenuOptions | None = None) -> int:
     # The root delimiter does not end parsing of subcommand options.
     command_args = args[1:] if args[:1] == ["--"] else args
     readiness_command = command_args and command_args[0] in {"doctor", "setup"}
+    clean_command = command_args[:1] == ["clean"]
     # Typer can reject arguments before the command receives its --json option.
     options = command_args[:command_args.index("--")] if "--" in command_args else command_args
     json_output = "--json" in options
@@ -761,17 +820,19 @@ def run_command(args: list[str], *, menu: MenuOptions | None = None) -> int:
     except (UsageError, SettingsError) as error:
         if isinstance(error, SettingsError):
             error = UsageError(str(error))
-        elif readiness_command:
+        elif readiness_command or clean_command:
             # Parser errors may contain rejected arguments, including pasted credentials.
             command = command_args[0]
             error = UsageError(f"Invalid arguments. Run pdfextractor {command} --help for supported options.")
         if json_output:
             typer.echo(json.dumps({"results": [], "error": error.format_message()}))
+            if clean_command:
+                typer.echo(error.format_message(), err=True)
         else:
             error.show()
         return 2
     # Typer returns 130 after a KeyboardInterrupt in non-standalone mode.
-    if exit_code == 130 and (json_output or readiness_command):
+    if exit_code == 130 and (json_output or readiness_command or clean_command):
         if json_output:
             typer.echo(json.dumps({"results": [], "error": "Cancelled."}))
         else:

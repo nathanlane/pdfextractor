@@ -168,14 +168,7 @@ def plan_report_destination(
     check_windows_destination(path)
     if path.suffix != ".json":
         raise ValueError("The OCR report needs a filename ending in lowercase .json.")
-    destination = path.parent.resolve() / path.name
-    check_windows_destination(destination)
-    if destination.exists() or destination.is_symlink():
-        raise ValueError(f"OCR report destination {destination} already exists. Choose a fresh .json path.")
-    # A dangling parent link can resolve to a directory we would otherwise create.
-    for parent in dict.fromkeys((path.parent.absolute(), destination.parent)):
-        require_directory_ancestor(parent, "OCR report parent", writable=True)
-
+    destination = _fresh_destination(path, "OCR report", "Choose a fresh .json path.")
     key = Path(_path_key(destination))
     if upload_cache is None:
         # Match Gradio's default without requiring it for CLI and terminal use.
@@ -185,9 +178,35 @@ def plan_report_destination(
     for plan in plans:
         protected_paths = (plan.pdf.path, *plan.paths(include_partials=True))
         for protected in protected_paths:
-            protected_key = Path(_path_key(protected))
-            if key.is_relative_to(protected_key) or protected_key.is_relative_to(key):
+            if _paths_collide(key, protected):
                 raise ValueError(f"OCR report destination {destination} collides with {protected}.")
+    return destination
+
+
+def plan_clean_destination(path: Path, source: Path) -> Path:
+    """Require a fresh destination separate from the original Markdown."""
+    if path.name in {"", ".."}:
+        raise ValueError("Choose a destination with a filename.")
+    check_windows_destination(path)
+    destination = _fresh_destination(path, "Clean", "Choose a fresh copy path.")
+    if _paths_collide(Path(_path_key(destination)), source):
+        raise ValueError(f"Clean destination {destination} collides with the input.")
+    return destination
+
+
+def _paths_collide(key: Path, protected: Path) -> bool:
+    protected_key = Path(_path_key(protected))
+    return key.is_relative_to(protected_key) or protected_key.is_relative_to(key)
+
+
+def _fresh_destination(path: Path, label: str, remedy: str) -> Path:
+    destination = path.parent.resolve() / path.name
+    check_windows_destination(destination)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"{label} destination {destination} already exists. {remedy}")
+    # A dangling parent link can resolve to a directory we would otherwise create.
+    for parent in dict.fromkeys((path.parent.absolute(), destination.parent)):
+        require_directory_ancestor(parent, f"{label} parent", writable=True)
     return destination
 
 

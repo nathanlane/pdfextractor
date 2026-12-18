@@ -1,6 +1,6 @@
 ---
 name: pdfextractor
-description: Inspect research PDFs, extract embedded text locally, or run explicitly authorized OCR with PDFExtractor. Use for text coverage, scanned papers, PDF page ranges, Markdown or plain-text extraction, interpreting OCR reports, and reviewing transcription fidelity on request. Use other workflows for reviewing paper content, editing Markdown, or ingesting documents into an index.
+description: Inspect research PDFs, extract embedded text locally, clean extracted Markdown, or run explicitly authorized OCR with PDFExtractor. Use for text coverage, scanned papers, PDF page ranges, Markdown or plain-text extraction, interpreting OCR reports, and reviewing transcription fidelity on request. Use other workflows for reviewing paper content, editorial rewriting, or ingesting documents into an index.
 metadata:
   version: "1.1.1"
   provenance: original
@@ -68,6 +68,21 @@ signed links, or pass them to the CLI.
   and transcription outputs. Preview and decline create no report. An explicit
   all-skipped execution can save the report without credentials or upload
   approval when nothing needs OCR.
+
+## Clean extracted Markdown
+
+1. Use `pdfextractor clean paper.md --out paper.cleaned.md --dry-run --json
+   --non-interactive` to preview mechanical normalization of one local file.
+   To check split words, add `--repair --source paper.pdf` using the original
+   local PDF. Choose a fresh destination separate from both inputs.
+2. Check the exit code, `verified`, the planned `destination`, `verified_joins`,
+   PDF coverage and findings. Zero verified joins can be a successful result.
+   Explain skips and remaining damage using their reasons and original lines
+   and physical pages when available.
+3. For an explicitly requested save, repeat with the same inputs, options
+   and destination and remove `--dry-run`. Check `status`, `published` and the
+   returned destination, then verify the saved text and page markers. Leave
+   unresolved passages intact. Cleaning never starts OCR or rewrites them.
 
 ## Run authorized OCR
 

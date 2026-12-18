@@ -329,6 +329,71 @@ same allowed repairs in place, and `--dry-run` previews whether the file would
 change. All modes ignore formatter configuration files. Style findings are
 advisory and do not change the exit status. Input and tool failures exit 1.
 
+### Preview or save a verified copy
+
+Use `clean` on one local UTF-8 Markdown file. The transport pass removes one
+initial UTF-8 BOM and converts CRLF and lone CR line endings to LF. The prose
+passes correct reversible encoding damage one editable line span at a time,
+compose Latin letters and their combining marks to NFC, and expand ﬁ, ﬂ, ﬀ,
+ﬃ and ﬄ. They preserve other scripts, character width, intentional invisible
+characters and markup. Tables, headings, lists, quotations, code, math, HTML,
+citations, footnotes, links, URLs and entities are protected. Ambiguous table
+boundaries protect the entire affected page or unmarked region.
+
+At the end of a marked page or an unmarked document, the exact three-line
+JSTOR notice can lose its equal, nonempty runs of NUL padding around the
+download address and UTC timestamp. The notice itself is preserved. The
+audit reports counts and original locations for changes,
+encoding skips and residual findings such as other NULs and possible word
+splits. Reports omit source text and notice details. An edit that would
+require another correction on a fresh run fails verification. Default cleaning
+preserves split words and requires no network or PDF.
+
+```bash
+pdfextractor clean paper.md
+pdfextractor clean paper.md --out paper.cleaned.md --dry-run --json --non-interactive
+pdfextractor clean paper.md --out paper.cleaned.md
+```
+
+The first two commands preview without creating files or directories.
+The last saves a separate copy to a fresh path after verification, even when
+the content is unchanged. The report shows content changes and publication
+separately. Exit 0 means verification succeeded, exit 1 indicates a file,
+decoding, verification or publication failure, and exit 2 indicates rejected
+arguments or an invalid destination.
+
+Use `--repair --source paper.pdf` to check discretionary word splits against
+embedded text on explicitly marked physical pages. A join requires three
+intact instances of the spelling and a unique match in the PDF's local text
+and line layout. Keep the original PDF and Markdown and choose a fresh
+destination separate from both.
+
+```bash
+pdfextractor clean paper.md --repair --source paper.pdf --out paper.cleaned.md --dry-run --json --non-interactive
+pdfextractor clean paper.md --repair --source paper.pdf --out paper.cleaned.md --json --non-interactive
+```
+
+Check the planned destination, verification status, join count, PDF coverage
+and findings before explicitly saving by removing `--dry-run`. After saving,
+check the reported destination and publication status, and open the copy to
+confirm the saved text and physical page markers. Report unresolved damage
+with its reasons and original locations. Zero verified joins is a successful
+result when verification succeeds. With `--repair` alone the report records
+missing source evidence. An unreadable supplied PDF or duplicate or decreasing
+repair markers exit 1. Using `--source` by itself or choosing an input alias as
+the destination exits 2, including during a preview. Cleaning runs offline.
+Leave unresolved passages as they are. This workflow never starts OCR.
+
+Try this in a folder with fresh example paths.
+
+```bash
+printf '%s\n' 'A cafÃ©.' 'In code: `ﬁ`.' > example.md
+pdfextractor clean example.md --out example.cleaned.md
+```
+
+The copy has `A café.` on its first line and preserves the inline code and
+its ligature on the second.
+
 ## Store provider keys privately
 
 Set `OPENROUTER_API_KEY` or `DEEPINFRA_API_KEY` in your environment or store

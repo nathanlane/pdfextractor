@@ -1,6 +1,6 @@
 [project]
 name = "pdfextractor"
-version = "0.1.0"
+version = "0.2.0"
 description = "Convert PDFs to clean Markdown with AI-powered OCR and intelligent layout analysis."
 readme = "README.md"
 license = "AGPL-3.0-only"
