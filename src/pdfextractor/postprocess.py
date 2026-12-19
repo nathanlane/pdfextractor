@@ -5,8 +5,9 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+import errno
 from functools import cache
-from itertools import accumulate
+from itertools import accumulate, zip_longest
 from pathlib import Path
 import re
 from string import punctuation
@@ -21,8 +22,14 @@ from pdfextractor import outputs, pdf, word_join
 _PAGE = re.compile(r" {0,3}<!-- page: ([0-9]+) -->[ \t]*")
 _EOL = re.compile(r"\r\n?")
 _LINE = re.compile(r"([^\n\f]*)([\n\f]|$)")
-# Eight repeated code units on either byte parity provide evidence of alternation.
+# Eight repeated code units on either byte parity provide evidence of misdecoding.
 _ALTERNATING_NULS = re.compile(rb"(?:(?<!\x00)\x00[^\x00]){8}|(?:[^\x00]\x00(?!\x00)){8}")
+# A NUL at any fixed phase recurs across eight units, excluding all-NUL padding units.
+_PERIOD_FOUR_NULS = re.compile(
+    rb"(?:(?!\x00{4})\x00...){8}|(?:(?!\x00{4}).\x00..){8}|"
+    rb"(?:(?!\x00{4})..\x00.){8}|(?:(?!\x00{4})...\x00){8}",
+    re.DOTALL,
+)
 _UTF_SIGNATURES = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")
 _FENCE = re.compile(r"`{3,}|~{3,}")
 _HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
@@ -163,11 +170,28 @@ class CleanReport:
     verified_joins: int = 0
 
 
+def _verification_error(reason: str, location: Line | Edit) -> ValueError:
+    number = location.number if isinstance(location, Line) else location.line
+    page = f", page {location.page}" if location.page is not None else ""
+    return ValueError(f"Verification failed: {reason} at line {number}{page}.")
+
+
+def _edit_location(text: str, edit: Edit) -> Line | Edit:
+    # Transport edits may fail before their page provenance has been assigned.
+    normalized = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    prefix = text[:edit.start].removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = _classify(normalized)
+    index = bisect_right([line.start for line in lines], len(prefix)) - 1
+    return lines[index] if index >= 0 else edit
+
+
 def _decode(data: bytes) -> str:
     if data.startswith(_UTF_SIGNATURES):
         raise ValueError("Decoding failed: UTF-16 or UTF-32 signature.")
     if _ALTERNATING_NULS.search(data):
         raise ValueError("Decoding failed: sustained alternating NUL bytes.")
+    if _PERIOD_FOUR_NULS.search(data):
+        raise ValueError("Decoding failed: sustained period-4 NUL bytes.")
     try:
         return data.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
@@ -191,10 +215,10 @@ def _apply(text: str, edits: list[Edit]) -> str:
     cursor = 0
     for edit in sorted(edits, key=lambda edit: edit.start):
         if edit.start < cursor:
-            raise ValueError(f"Verification failed: overlapping edits at line {edit.line}.")
+            raise _verification_error(f"overlapping edits ({edit.rule})", _edit_location(text, edit))
         end = edit.start + len(edit.expected)
         if not edit.expected or text[edit.start:end] != edit.expected:
-            raise ValueError(f"Verification failed: edit replay at line {edit.line}.")
+            raise _verification_error(f"edit replay ({edit.rule})", _edit_location(text, edit))
         pieces.extend((text[cursor:edit.start], edit.replacement))
         cursor = end
     pieces.append(text[cursor:])
@@ -538,7 +562,12 @@ def _apply_normalization(text: str, lines: list[Line], edits: list[Edit]) -> tup
     changed = _apply(text, edits)
     updated = _physical_lines(changed)
     if len(updated) != len(lines):
-        raise ValueError("Verification failed: normalization changed line boundaries.")
+        boundary_edit = next((
+            edit for edit in sorted(edits, key=lambda edit: edit.start)
+            if re.findall(r"[\n\f]", edit.expected) != re.findall(r"[\n\f]", edit.replacement)
+        ), None)
+        location = _edit_location(text, boundary_edit) if boundary_edit else _text_difference(lines, updated)
+        raise _verification_error(f"{edits[0].rule} changed line boundaries", location)
     ordered = sorted(edits, key=lambda edit: edit.start)
     ends = [edit.start + len(edit.expected) for edit in ordered]
     shifts = list(accumulate((len(edit.replacement) - len(edit.expected) for edit in ordered), initial=0))
@@ -676,14 +705,14 @@ def _merge_repaired_lines(lines: list[Line]) -> list[Line]:
     return merged
 
 
-def _verify_repairs(text: str, lines: list[Line], changed: str, edits: list[Edit]) -> None:
+def _verify_repairs(text: str, lines: list[Line], changed: str, edits: list[Edit]) -> list[Line]:
     """Check R1 deletion permissions and reparse with the surviving provenance."""
     if not edits:
-        return
+        return lines
     spans = list(_repair_spans(text, lines))
     offsets = [start for start, _, _ in spans]
     line_offsets = [line.start for line in lines]
-    for edit in edits:
+    for edit in sorted(edits, key=lambda edit: edit.start):
         position = bisect_right(offsets, edit.start) - 1
         line = lines[bisect_right(line_offsets, edit.start) - 1]
         if (
@@ -692,28 +721,34 @@ def _verify_repairs(text: str, lines: list[Line], changed: str, edits: list[Edit
             or edit.rule != "word_join" or edit.line != line.number
             or edit.expected not in word_join.JOIN_SEPARATORS or edit.replacement
         ):
-            raise ValueError(f"Verification failed: invalid word_join deletion at line {edit.line}.")
+            raise _verification_error("invalid word_join deletion", line)
     projected = _repair_projection(text, lines, edits)
     merged = _merge_repaired_lines(projected)
     observed = _classify(changed)
     if len(merged) != len(observed):
-        raise ValueError("Verification failed: word_join changed unexpected line boundaries.")
+        raise _verification_error(
+            "word_join changed unexpected line boundaries", _text_difference(merged, observed),
+        )
     for expected, actual in zip(merged, observed):
         actual.number = expected.number
-    _verify_structure(merged, observed)
-    if _breaks(projected) != _breaks(lines) or _numbers(lines) != _numbers(observed):
-        raise ValueError("Verification failed: word_join changed hard breaks or ordered numeric expressions.")
-    if _inline_moved(merged, observed):
-        raise ValueError("Verification failed: word_join changed markup interpretation.")
+    _verify_structure(merged, observed, "word_join")
+    if location := _first_difference(_breaks(lines), _breaks(projected)):
+        raise _verification_error("word_join changed hard breaks", location)
+    if location := _first_difference(_numbers(lines), _numbers(observed)):
+        raise _verification_error("word_join changed ordered numeric expressions", location)
+    if location := _inline_moved(merged, observed):
+        raise _verification_error("word_join changed markup interpretation", location)
+    return merged
 
 
-def _protected(lines: list[Line]) -> list[tuple[int, str, str]]:
+def _protected(lines: list[Line], padding: dict[int, str] | None = None) -> list[tuple[Line, tuple]]:
     protected = []
     for line in lines:
         if line.kind:
-            protected.append((line.number, line.kind, line.text))
+            body = padding.get(line.start, line.text) if padding else line.text
+            protected.append((line, (line.number, line.kind, body)))
         else:
-            protected.extend((line.number, "inline", line.text[start:end]) for start, end in line.inline)
+            protected.extend((line, (line.number, "inline", line.text[start:end])) for start, end in line.inline)
     return protected
 
 
@@ -734,44 +769,79 @@ def _delimiter_flanking(line: Line) -> list[tuple[str, bool, bool]]:
     return flanking
 
 
-def _markup_violation(before: list[Line], after: list[Line]) -> str:
+def _first_difference(before: list[tuple[Line, tuple]], after: list[tuple[Line, tuple]]) -> Line | None:
+    """Compare the same ordered values, retaining locations for diagnostics."""
+    earlier = None
+    for left, right in zip_longest(before, after):
+        if left is None:
+            return earlier or right[0]
+        if right is None:
+            return earlier or left[0]
+        # A repeated value can hide an insertion or deletion on an earlier line.
+        # Location differences help attribute a failure but do not cause one.
+        if earlier is None and left[0].number != right[0].number:
+            earlier = min(left[0], right[0], key=lambda line: line.number)
+        if left[1] != right[1]:
+            return earlier or min(left[0], right[0], key=lambda line: line.number)
+    return None
+
+
+def _text_difference(before: list[Line], after: list[Line]) -> Line:
+    for left, right in zip_longest(before, after):
+        if left is None:
+            return before[-1] if before else right
+        if right is None or (left.text, left.separator) != (right.text, right.separator):
+            return left
+    return Line("", 0, 1, "")
+
+
+def _original_location(location: Line, before: list[Line], after: list[Line]) -> Line:
+    # New protected spans, markers, or numbers may exist only in the candidate.
+    return next((original for original, observed in zip(before, after) if location is observed), location)
+
+
+def _markup_violation(
+    before: list[Line], after: list[Line], padding: dict[int, str] | None = None,
+) -> tuple[str, Line] | None:
     """Give a safe reason when the surrounding markup changes."""
-    markers = [(line.number, line.text) for line in after if line.kind == "marker"]
-    original_markers = [(line.number, line.text) for line in before if line.kind == "marker"]
-    if markers != original_markers:
-        return "page markers changed"
-    if _breaks(after) != _breaks(before):
-        return "hard breaks changed"
-    if _protected(after) != _protected(before):
-        return "protected bytes changed"
-    if len(before) != len(after) or any(
-        left.separator != right.separator
-        or bool(left.text.strip()) != bool(right.text.strip())
-        or _delimiter_flanking(left) != _delimiter_flanking(right)
-        for left, right in zip(before, after)
-    ):
-        return "markup interpretation changed"
-    return ""
+    markers = [(line, (line.number, line.text)) for line in after if line.kind == "marker"]
+    original_markers = [(line, (line.number, line.text)) for line in before if line.kind == "marker"]
+    if location := _first_difference(original_markers, markers):
+        return "page markers changed", location
+    if location := _first_difference(_breaks(before), _breaks(after)):
+        return "hard breaks changed", location
+    if location := _first_difference(_protected(before, padding), _protected(after)):
+        return "protected bytes changed", location
+    if len(before) != len(after):
+        return "markup interpretation changed", _text_difference(before, after)
+    for left, right in zip(before, after):
+        if (
+            left.separator != right.separator
+            or bool(left.text.strip()) != bool(right.text.strip())
+            or _delimiter_flanking(left) != _delimiter_flanking(right)
+        ):
+            return "markup interpretation changed", left
+    return None
 
 
-def _inline_moved(projected: list[Line], observed: list[Line]) -> bool:
+def _inline_moved(projected: list[Line], observed: list[Line]) -> Line | None:
     """Compare ranges even when identical protected strings repeat on a line."""
-    return any(
-        not expected.kind and expected.inline != actual.inline
-        for expected, actual in zip(projected, observed)
-    )
+    return next((
+        expected for expected, actual in zip(projected, observed)
+        if not expected.kind and expected.inline != actual.inline
+    ), None)
 
 
 def _encoding_changes_markup(text: str, lines: list[Line], edits: list[Edit]) -> bool:
     """Check the proposal in context while retaining the original permissions."""
     changed, projected = _apply_normalization(text, lines, edits)
     observed = _classify(changed)
-    return bool(_markup_violation(lines, observed)) or _inline_moved(projected, observed)
+    return bool(_markup_violation(lines, observed)) or _inline_moved(projected, observed) is not None
 
 
-def _numbers(lines: list[Line]) -> list[tuple[int | None, str]]:
+def _numbers(lines: list[Line]) -> list[tuple[Line, tuple]]:
     return [
-        (line.page, match[0].strip())
+        (line, (line.page, match[0].strip()))
         for line in lines
         for match in _NUMBER.finditer(line.text)
     ]
@@ -782,16 +852,21 @@ def _verify(
     read_page: Callable[[int], word_join.PdfPage | None] | None,
 ) -> None:
     # The journal and the permissions check must be independent of each other.
+    # Encoding edits are not re-derived here: proposal-time inversion proves
+    # reversibility, and the single fresh transform below checks rerun stability.
     baseline = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     baseline_lines = _classify(baseline)
     replayed = _apply(text, journal[0])
     if replayed != baseline:
-        _verify_structure(baseline_lines, _classify(replayed))
-        raise ValueError("Verification failed: edit exceeds N1 transport changes.")
+        replayed_lines = _classify(replayed)
+        _verify_structure(baseline_lines, replayed_lines, "N1 transport")
+        raise _verification_error(
+            "edit exceeds N1 transport changes", _text_difference(baseline_lines, replayed_lines),
+        )
 
-    for edit in journal[0]:
+    for edit in sorted(journal[0], key=lambda edit: edit.start):
         if not _permitted_transport_edit(edit):
-            raise ValueError(f"Verification failed: edit exceeds N1 transport at line {edit.line}.")
+            raise _verification_error("edit exceeds N1 transport", _edit_location(text, edit))
 
     lines = classified = baseline_lines
     normalization = journal[1:-1] if repair else journal[1:]
@@ -800,52 +875,100 @@ def _verify(
             continue
         changed, projected = _apply_normalization(replayed, lines, edits)
         changed_lines = _classify(changed)
+        compared = changed_lines
+        padding = {}
         if rule == "padding":
-            if edits != _padding_edits(lines):
-                raise ValueError("Verification failed: edit exceeds verified padding.")
-            if _numbers(changed_lines) != _numbers(classified):
-                raise ValueError("Verification failed: ordered numeric expressions changed.")
+            compared = changed_lines.copy()
+            offsets = [line.start for line in lines]
+            for edit in edits:
+                index = bisect_right(offsets, edit.start) - 1
+                if not _permitted_padding_edit(edit, lines, index):
+                    continue
+                padding[edit.start] = edit.replacement
+                # Removing NULs can expose indented code. Compare the exact
+                # surviving notice rows with their frozen N1 protection.
+                for row in range(index - 1, index + 2):
+                    before, after = classified[row], changed_lines[row]
+                    if before.kind == "notice" and after.text == padding.get(before.start, before.text):
+                        compared[row] = replace(after, kind="notice")
+        _verify_structure(classified, compared, rule, padding)
+        if rule == "padding":
+            if len(padding) != len(edits):
+                edit = min((edit for edit in edits if edit.start not in padding), key=lambda edit: edit.start)
+                location = lines[bisect_right(offsets, edit.start) - 1]
+                raise _verification_error("edit exceeds verified padding", location)
         else:
-            _verify_structure(classified, changed_lines)
             _verify_prose_edits(lines, rule, edits)
-            if _inline_moved(projected, changed_lines):
-                raise ValueError(f"Verification failed: {rule} changed markup interpretation.")
+        if location := _inline_moved(projected, changed_lines):
+            raise _verification_error(f"{rule} changed markup interpretation", location)
         replayed, lines, classified = changed, projected, changed_lines
 
     if repair:
         changed = _apply(replayed, journal[-1])
-        _verify_repairs(replayed, lines, changed, journal[-1])
+        lines = _verify_repairs(replayed, lines, changed, journal[-1])
         replayed = changed
     if replayed != candidate:
-        raise ValueError("Verification failed: edit replay disagrees with the candidate.")
+        raise _verification_error(
+            "edit replay disagrees with the candidate", _text_difference(lines, _classify(candidate)),
+        )
     repeated, repeated_journal, repeated_lines, _ = _transform(candidate)
     if repair:
         edits, _, _ = _repair(repeated, repeated_lines, read_page)
         repeated_journal.append(edits)
         repeated = _apply(repeated, edits)
     if repeated != candidate:
-        edit = next(edit for edits in repeated_journal for edit in edits)
-        raise ValueError(f"Verification failed: a fresh rerun changes {edit.rule} at line {edit.line}.")
+        positions = {}
+        for index, line in enumerate(repeated_lines):
+            positions.setdefault((line.number, line.page), index)
+        edit = min(
+            (edit for edits in repeated_journal for edit in edits),
+            key=lambda edit: (edit.line, positions.get((edit.line, edit.page), len(lines))),
+            default=None,
+        )
+        if edit is None:
+            raise _verification_error(
+                "fresh rerun edit replay disagrees with the candidate", _text_difference(lines, _classify(repeated)),
+            )
+        index = positions.get((edit.line, edit.page), len(lines))
+        location = lines[index] if index < len(lines) else edit
+        # Removing an additional leading BOM can reveal the physical page marker.
+        if location.page is None and edit.page is not None:
+            location = replace(location, page=edit.page)
+        raise _verification_error(f"a fresh rerun changes {edit.rule}", location)
 
 
-def _verify_structure(before: list[Line], after: list[Line]) -> None:
-    if reason := _markup_violation(before, after):
-        raise ValueError(f"Verification failed: {reason}.")
-    if _numbers(after) != _numbers(before):
-        raise ValueError("Verification failed: ordered numeric expressions changed.")
+def _verify_structure(
+    before: list[Line], after: list[Line], rule: str, padding: dict[int, str] | None = None,
+) -> None:
+    if violation := _markup_violation(before, after, padding):
+        reason, location = violation
+        raise _verification_error(f"{rule}: {reason}", _original_location(location, before, after))
+    if location := _first_difference(_numbers(before), _numbers(after)):
+        raise _verification_error(
+            f"{rule}: ordered numeric expressions changed", _original_location(location, before, after),
+        )
 
 
 def _verify_prose_edits(lines: list[Line], rule: str, edits: list[Edit]) -> None:
     """Check pass-relative ranges and their recorded original locations."""
     offsets = [line.start for line in lines]
-    for edit in edits:
+    for edit in sorted(edits, key=lambda edit: edit.start):
         line = lines[bisect_right(offsets, edit.start) - 1]
         start = edit.start - line.start
         end = start + len(edit.expected)
-        if not any(left <= start < end <= right for left, right in _editable_spans(line)):
-            raise ValueError(f"Verification failed: {rule} edit touches protected bytes at line {edit.line}.")
+        span_end = next(
+            (right for left, right in _editable_spans(line) if left <= start < end <= right), None,
+        )
+        if span_end is None:
+            raise _verification_error(f"{rule} edit touches protected bytes", line)
         if edit.rule != rule or edit.line != line.number or edit.page != line.page:
-            raise ValueError(f"Verification failed: invalid {rule} provenance at line {line.number}.")
+            raise _verification_error(f"invalid {rule} provenance", line)
+        if rule == "nfc":
+            following = line.text[end:end + 1] if end < span_end else ""
+            if not _permitted_nfc_edit(edit, following):
+                raise _verification_error("invalid nfc replacement", line)
+        if rule == "ligature" and not _permitted_ligature_edit(edit):
+            raise _verification_error("invalid ligature replacement", line)
 
 
 def _permitted_transport_edit(edit: Edit) -> bool:
@@ -854,9 +977,54 @@ def _permitted_transport_edit(edit: Edit) -> bool:
     return edit.rule == "line_ending" and edit.expected in {"\r", "\r\n"} and edit.replacement == "\n"
 
 
-def _breaks(lines: list[Line]) -> list[tuple[int, str]]:
+def _permitted_nfc_edit(edit: Edit, following: str) -> bool:
+    """Require NFC of one complete Latin-led cluster within the editable span."""
+    first, *marks = edit.expected
+    return (
+        unicodedata.category(first).startswith("L")
+        and unicodedata.name(first, "").startswith(_LATIN_LETTER_NAMES)
+        and not unicodedata.decomposition(first).startswith("<")
+        and all(unicodedata.category(mark).startswith("M") for mark in marks)
+        and not (following and unicodedata.category(following[0]).startswith("M"))
+        and edit.replacement == unicodedata.normalize("NFC", edit.expected)
+        and edit.replacement != edit.expected
+    )
+
+
+def _permitted_ligature_edit(edit: Edit) -> bool:
+    """Require the specified expansion of a single supported ligature."""
+    return _LIGATURES.get(edit.expected) == edit.replacement
+
+
+def _permitted_padding_edit(edit: Edit, lines: list[Line], index: int) -> bool:
+    """Certify an exact, paired NUL removal on a terminal classified notice."""
+    if not 0 < index < len(lines) - 1:
+        return False
+    first, middle, last = lines[index - 1:index + 2]
+    if (
+        edit.rule != "padding" or edit.start != middle.start or edit.expected != middle.text
+        or edit.line != middle.number or edit.page != middle.page
+        or any(line.kind != "notice" for line in (first, middle, last))
+        or first.text.rstrip(" \t") != _NOTICE_START or last.text.rstrip(" \t") != _NOTICE_END
+    ):
+        return False
+    padded = _NOTICE_PADDING.fullmatch(middle.text)
+    if (
+        not padded or len(padded[1]) != len(padded[3])
+        or padded[2] != edit.replacement or not _NOTICE_PAYLOAD.fullmatch(padded[2])
+    ):
+        return False
+    for following_index in range(index + 2, len(lines)):
+        following = lines[following_index]
+        if last.separator == "\f" or following.text.strip(" \t"):
+            return middle.page is not None and (last.separator == "\f" or following.kind == "marker")
+        last = following
+    return middle.page is not None or not any(line.kind == "marker" for line in lines)
+
+
+def _breaks(lines: list[Line]) -> list[tuple[Line, tuple]]:
     return [
-        (line.number, match[0]) for line in lines
+        (line, (line.number, match[0])) for line in lines
         if line.separator == "\n" and (match := _HARD_BREAK.search(line.text))
     ]
 
@@ -885,6 +1053,8 @@ def _coverage(lines: list[Line]) -> dict[str, int]:
 
 
 def _character_rule(char: str, protected: bool) -> str:
+    if char in "\u00ad\u00ac":
+        return ""
     if char == "\0":
         return "nul"
     if char == "\ufeff":
@@ -1022,9 +1192,16 @@ def clean_markdown(
         except FileExistsError:
             report.status = "failed"
             report.error = "Publication failed: a competing writer created the destination."
-        except (OSError, KeyboardInterrupt):
+        except OSError as error:
             report.status = "failed"
-            report.error = "Publication failed. Choose a writable local folder that supports hard links."
+            cause = error.__cause__ if isinstance(error.__cause__, OSError) else error
+            category = type(cause).__name__
+            if code := errno.errorcode.get(cause.errno):
+                category += f" {code}"
+            report.error = (
+                f"Publication failed ({category}). "
+                "Choose a writable local folder that supports hard links."
+            )
         else:
             report.status = "completed"
             report.published = True

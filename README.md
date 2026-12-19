@@ -1,6 +1,9 @@
 # PDFExtractor
 
 Inspect local PDFs and extract embedded text to Markdown or plain text from the CLI or a Codex or Claude Code agent. Installed PDFExtractor inspects and extracts files offline, without a website login or API key, and offers explicit, separately approved OCR for scanned pages.
+The standalone [`clean` command](docs/usage.md#preview-or-save-a-verified-copy)
+processes existing Markdown offline, with optional PDF-backed word repair
+and verified copies at fresh paths.
 
 [Install](#install) · [CLI Quickstart](#cli-quickstart) · [Agent Quickstart](#agent-quickstart)
 
@@ -94,18 +97,17 @@ Local inspection and extraction upload nothing. For sparse or empty pages, follo
 ```mermaid
 flowchart TD
     Agent[Agent skill] --> CLI[CLI commands]
-    Menu[Terminal menu] --> CLI
-    CLI --> Extract[Local extraction]
-    CLI --> OCR[Explicit OCR]
-    Notebooks[Notebooks] --> Extract
-    Notebooks --> OCR
-    Extract --> Cleanup[Cleanup by default]
-    OCR --> Cleanup
-    Cleanup --> Publish[Atomic publication]
+    Menu[Terminal menu] -->|Extract / OCR| CLI
+    CLI --> Convert[Local extraction or explicit OCR]
+    Notebooks[Notebooks] --> Convert
+    Convert -->|Cleanup by default| Publish[Atomic publication]
+    CLI -->|Markdown, optional source PDF| Clean[Standalone cleaning]
+    Clean --> Preview[Verified preview]
+    Clean -->|Save verified Markdown copy| Publish
     Publish --> File[Markdown or plain text]
 ```
 
-Local extraction reads embedded text. OCR uses a provider after batch approval. See the [architecture decision](docs/adr/0001-agent-first-pdf-extraction.md).
+Local extraction reads embedded text. OCR uses a provider after batch approval. Standalone cleaning is available from the CLI and agent skill. See the [architecture decision](docs/adr/0001-agent-first-pdf-extraction.md).
 
 ## Guides and help
 

@@ -331,20 +331,31 @@ advisory and do not change the exit status. Input and tool failures exit 1.
 
 ### Preview or save a verified copy
 
-Use `clean` on one local UTF-8 Markdown file. The transport pass removes one
-initial UTF-8 BOM and converts CRLF and lone CR line endings to LF. The prose
+Use `clean` on one local UTF-8 Markdown file. UTF-16 and UTF-32 signatures are
+rejected, as are sustained alternating NUL bytes suggesting misdecoded UTF-16
+and sustained fixed-period NUL patterns suggesting UTF-32. A file without a
+signature or either NUL pattern is treated as UTF-8 if its bytes happen to be
+valid UTF-8.
+
+The transport pass removes one initial UTF-8 BOM and converts CRLF and lone
+CR line endings to LF. The prose
 passes correct reversible encoding damage one editable line span at a time,
 compose Latin letters and their combining marks to NFC, and expand ﬁ, ﬂ, ﬀ,
 ﬃ and ﬄ. They preserve other scripts, character width, intentional invisible
-characters and markup. Tables, headings, lists, quotations, code, math, HTML,
-citations, footnotes, links, URLs and entities are protected. Ambiguous table
+characters and markup, along with remaining whitespace, page markers and hard
+breaks. Tables, headings, lists, quotations, code, math, HTML, citations,
+footnotes, links, URLs and entities are protected. Ambiguous table
 boundaries protect the entire affected page or unmarked region.
+After transport normalization, protected bytes are preserved except for the
+JSTOR padding described below. A verified copy preserves ordered numeric
+expressions.
 
 At the end of a marked page or an unmarked document, the exact three-line
 JSTOR notice can lose its equal, nonempty runs of NUL padding around the
 download address and UTC timestamp. The notice itself is preserved. The
-audit reports counts and original locations for changes,
-encoding skips and residual findings such as other NULs and possible word
+audit reports coverage (eligible prose spans, protected blocks and protected
+inline spans), counts and original locations for changes, encoding skips and
+residual findings such as other NULs and possible word
 splits. Reports omit source text and notice details. An edit that would
 require another correction on a fresh run fails verification. Default cleaning
 preserves split words and requires no network or PDF.
@@ -357,16 +368,36 @@ pdfextractor clean paper.md --out paper.cleaned.md
 
 The first two commands preview without creating files or directories.
 The last saves a separate copy to a fresh path after verification, even when
-the content is unchanged. The report shows content changes and publication
-separately. Exit 0 means verification succeeded, exit 1 indicates a file,
+the content is unchanged. Saves require a writable local folder that supports
+hard links for atomic publication without replacement. The report shows
+content changes, verification and publication separately. Exit 0 means a
+verified preview or completed save, exit 1 indicates cancellation or a file,
 decoding, verification or publication failure, and exit 2 indicates rejected
-arguments or an invalid destination.
+arguments or an invalid destination. A cancellation reports `Cancelled.`
+(with an empty `results` array in JSON). If interrupted just after the new
+hard link is made, the writer can recognize the completed save. Publication
+errors retain the audit with `status=failed`, `verified=true` and
+`published=false`. The error identifies a competing writer or the OS error
+category, with its symbolic error code when available.
+
+If recovering mojibake would change a numeric expression such as a page range,
+`clean` refuses the whole candidate with exit 1 and saves nothing. The error
+includes `encoding: ordered numeric expressions changed`, the original line
+number and the physical page when known. Fix or split the passage before
+trying again.
 
 Use `--repair --source paper.pdf` to check discretionary word splits against
-embedded text on explicitly marked physical pages. A join requires three
-intact instances of the spelling and a unique match in the PDF's local text
-and line layout. Keep the original PDF and Markdown and choose a fresh
-destination separate from both.
+embedded text on explicitly marked physical pages. A join requires at least
+three intact instances of the spelling in eligible prose, counted without
+regard to case, enclosing apostrophes or possessive endings. An intact
+spelling with a hyphen at that split vetoes the join. The PDF must uniquely
+match both fragments and the nearest intact word on each side after Latin
+NFC and ligature normalization, including case, possessives and enclosing
+apostrophes. Tokenization ignores non-connector punctuation on both sides.
+The PDF may omit the discretionary split marker, but a visible hyphen at
+the split vetoes repair. The line layout must also agree. A verified join
+removes only the split marker and one space or soft line break. Keep the
+original PDF and Markdown and choose a fresh destination separate from both.
 
 ```bash
 pdfextractor clean paper.md --repair --source paper.pdf --out paper.cleaned.md --dry-run --json --non-interactive
@@ -377,12 +408,17 @@ Check the planned destination, verification status, join count, PDF coverage
 and findings before explicitly saving by removing `--dry-run`. After saving,
 check the reported destination and publication status, and open the copy to
 confirm the saved text and physical page markers. Report unresolved damage
-with its reasons and original locations. Zero verified joins is a successful
-result when verification succeeds. With `--repair` alone the report records
-missing source evidence. An unreadable supplied PDF or duplicate or decreasing
-repair markers exit 1. Using `--source` by itself or choosing an input alias as
-the destination exits 2, including during a preview. Cleaning runs offline.
-Leave unresolved passages as they are. This workflow never starts OCR.
+with its reasons and original locations. PDF coverage and the plain-text
+`Verified joins` line are reported only for verified repair runs, including
+zero joins. Each JSON result object includes `verified_joins`, which is
+meaningful only when repair ran and `verified` is true. With `--repair` but
+no `--source`, each detected candidate with a known physical page receives a
+`missing_source` finding. Candidates without usable page locations receive
+`missing_markers` or `uncertain_page` findings. An unreadable supplied PDF
+or duplicate or decreasing repair markers exit 1. Using `--source` by itself
+or choosing an input alias as the destination exits 2, including during a
+preview. Cleaning runs offline. Leave unresolved passages as they are.
+This workflow never starts OCR.
 
 Try this in a folder with fresh example paths.
 

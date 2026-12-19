@@ -1,6 +1,9 @@
 """Exercise Markdown preview and publication with synthetic inputs."""
 
 import codecs
+from contextlib import redirect_stderr, redirect_stdout
+import errno
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,8 +15,10 @@ import unittest
 from unittest.mock import patch
 
 from ftfy import ExplainedText, fix_encoding_and_explain
+import pymupdf
 
-from pdfextractor import postprocess
+from pdfextractor import outputs, postprocess
+from pdfextractor.cli import run_command
 
 
 # Faults that cannot be expressed by file contents enter through the same main()
@@ -206,15 +211,86 @@ class CleanCliTests(unittest.TestCase):
         self.assertEqual(report["counts"], {"nul": 25, "replacement_character": 1})
         self.assertEqual((self.root / "copy.md").read_bytes(), data)
 
+    def test_period_four_decoding_and_padding_controls(self):
+        for data in ("ABCDEFGH".encode("utf-32-le"), "ABCDEFGH".encode("utf-32-be"),
+                     b"ab\0c" * 8, b"a\0\0b" * 8):
+            original = self.write(data)
+            for args in ((), ("--out", "copy.md")):
+                with self.subTest(data=data, args=args):
+                    run = self.cli(*args)
+                    self.result(run, 1, "failed", changed=None, published=False, verified=False)
+                    self.assertIn("period-4 NUL", run.stderr)
+                    self.assertFalse((self.root / "copy.md").exists())
+                    self.assertEqual(self.source.read_bytes(), original)
+
+        for body, counts in (
+            ("This content downloaded from\n" + "\0" * 32
+             + "archive.example 2031-01-20T00:00 UTC" + "\0" * 32
+             + "\nAll use subject to https://about.jstor.org/terms", {"padding": 1}),
+            ("Ordinary prose with a\0NUL and another\0one.", {"nul": 2}),
+            ("ABCDEF\0G", {"nul": 1}),
+            ("A\0\0\0" * 7, {"nul": 21}),
+        ):
+            with self.subTest(counts=counts):
+                self.write(body)
+                changed = "padding" in counts
+                preview = self.result(self.cli(), 0, "planned", changed=changed, published=False, verified=True)
+                self.assertEqual(preview["counts"], counts)
+                save = self.result(self.cli("--out", "copy.md"), 0, "completed", changed=changed,
+                                   published=True, verified=True)
+                self.assertEqual(save["counts"], counts)
+                copy = self.root / "copy.md"
+                self.assertEqual(copy.read_text(), body.replace("\0", "") if changed else body)
+                copy.unlink()
+
+    def test_period_four_mixed_masks_are_rejected(self):
+        for encoding in ("utf-32-le", "utf-32-be"):
+            original = self.write("Это мой дом и сад.".encode(encoding))
+            copy = self.root / f"{encoding}.md"
+            for args in ((), ("--out", copy.name)):
+                with self.subTest(encoding=encoding, args=args):
+                    run = self.cli(*args)
+                    self.result(run, 1, "failed", changed=None, published=False, verified=False)
+                    self.assertIn("period-4 NUL", run.stderr)
+                    self.assertFalse(copy.exists())
+                    self.assertEqual(self.source.read_bytes(), original)
+
     def test_double_bom_fails_in_both_modes(self):
-        original = self.write("\ufeff\ufeffWord")
+        original = self.write("\ufeff\ufeff<!-- page: 7 -->\nWord")
         for args in ((), ("--out", "copy.md")):
             with self.subTest(args=args):
                 run = self.cli(*args)
                 self.result(run, 1, "failed", changed=None, published=False, verified=False)
-                self.assertIn("fresh rerun", run.stderr)
+                self.assertIn("fresh rerun changes initial_bom at line 1, page 7", run.stderr)
                 self.assertFalse((self.root / "copy.md").exists())
                 self.assertEqual(self.source.read_bytes(), original)
+
+    def test_split_character_counts_are_exclusive(self):
+        for marker in ("\u00ad", "\u00ac"):
+            self.write(f"effi{marker} ciency and one\u200b invisible character.\n")
+            text = self.cli(mode="text")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("suspicious_split=1", text.stdout)
+            self.assertIn("zero_width=1", text.stdout)
+            report = self.result(self.cli(), 0, "planned", changed=False, published=False, verified=True)
+            self.assertEqual(report["counts"], {"suspicious_split": 1, "zero_width": 1})
+
+    def test_verified_joins_line_only_for_repair(self):
+        self.write("<!-- page: 4 -->\nNo split words.\n")
+        for args in ((), ("--dry-run", "--out", "copy.md")):
+            run = self.cli(*args, mode="text")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("Verified joins:", run.stdout)
+        repaired = self.cli("--repair", mode="text")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertIn("Verified joins: 0", repaired.stdout)
+        report = self.result(self.cli("--repair"), 0, "planned", changed=False, published=False, verified=True)
+        self.assertEqual(report["verified_joins"], 0)
+        self.assertEqual(set(report), {
+            "input", "destination", "status", "changed", "verified", "published", "counts",
+            "coverage", "findings", "error", "verified_joins",
+        })
+        self.assertFalse((self.root / "copy.md").exists())
 
     def test_prose_encoding_nfc_and_ligatures(self):
         original = (
@@ -585,6 +661,63 @@ class CleanCliTests(unittest.TestCase):
                     self.assertEqual(copy.read_bytes(), b"winner")
                     copy.unlink()
 
+    def test_publication_reports_cancellation_and_os_error_category(self):
+        body = "private-body-sentinel"
+        address = "archive.example"
+        original = self.write(
+            f"{body}\n\nThis content downloaded from\n\0\0{address} 2031-01-20T00:00 UTC\0\0\n"
+            "All use subject to https://about.jstor.org/terms"
+        )
+        copy = self.root / "copy.md"
+        for mode in ("text", "json"):
+            for fault, expected in (
+                (KeyboardInterrupt(), "Cancelled."),
+                (PermissionError(body), "PermissionError"),
+                (OSError(errno.ENOSPC, body), "ENOSPC"),
+            ):
+                with self.subTest(mode=mode, fault=type(fault).__name__), patch.object(
+                    outputs, "_publish_staged", side_effect=fault,
+                ):
+                    run = self.run_locally("--out", str(copy), mode=mode)
+                    self.assertEqual(run.returncode, 1, run.stderr)
+                    streams = run.stdout + run.stderr
+                    self.assertIn(expected, streams)
+                    for private in (body, address, "2031-01-20", "about.jstor.org", "This content downloaded"):
+                        self.assertNotIn(private, streams)
+                    if isinstance(fault, KeyboardInterrupt):
+                        self.assertNotIn("Publication failed", streams)
+                        if mode == "json":
+                            self.assertEqual(json.loads(run.stdout), {"results": [], "error": "Cancelled."})
+                    else:
+                        self.assertIn("Publication failed", run.stderr)
+                        if mode == "json":
+                            self.result(run, 1, "failed", changed=True, published=False, verified=True)
+                    self.assertFalse(copy.exists())
+                    self.assertEqual(self.source.read_bytes(), original)
+
+    def test_numeric_expression_verification_reports_first_original_location(self):
+        for second in ("", "Other pages pp. 56â€“78\n"):
+            original = self.write("<!-- page: 7 -->\nIntro.\npp. 12â€“34\n" + second)
+            for args in ((), ("--out", "copy.md")):
+                with self.subTest(args=args, second=bool(second)):
+                    run = self.cli(*args)
+                    self.result(run, 1, "failed", changed=None, published=False, verified=False)
+                    self.assertIn("encoding: ordered numeric expressions changed at line 3, page 7", run.stderr)
+                    self.assertNotIn("line 4", run.stderr)
+                    self.assertFalse((self.root / "copy.md").exists())
+                    self.assertEqual(self.source.read_bytes(), original)
+
+        self.write("<!-- page: 7 -->\nA number â€œ12â€\x9d.\n")
+        report = self.result(self.cli(), 0, "planned", changed=True, published=False, verified=True)
+        self.assertEqual(report["counts"], {"encoding": 1})
+
+    def test_markup_verification_reports_rule_and_original_location(self):
+        original = self.write("<!-- page: 7 -->\nIntro.\nfóo*bar*baz\n")
+        with patch.object(postprocess, "_latin_nfc_changes", side_effect=lambda span: [
+            (span.index("fóo"), span.index("fóo") + 3, "fóo "),
+        ] if "fóo" in span else []):
+            self.assert_fault_rejected(original, "nfc: markup interpretation changed at line 3, page 7")
+
     def test_verification_checks_withhold_candidate_in_preview_and_save(self):
         original = self.write(
             "\ufeff<!-- page: 7 -->\n"
@@ -651,7 +784,7 @@ class CleanCliTests(unittest.TestCase):
         for fault, before, after, reason in (
             ("prose_edit", "literal", "changed", "protected bytes"),
             ("prose_edit", "−4.5%", "+4.5%", "numeric expressions"),
-            ("prose_overlap", "", "", "overlapping edits at line 2"),
+            ("prose_overlap", "", "", "overlapping edits (nfc) at line 2, page 4"),
         ):
             with self.subTest(reason=reason):
                 run = self.cli("--out", "copy.md", fault=(fault, before, after))
@@ -659,3 +792,121 @@ class CleanCliTests(unittest.TestCase):
                 self.assertIn(reason, run.stderr)
                 self.assertFalse((self.root / "copy.md").exists())
                 self.assertEqual(self.source.read_bytes(), original)
+
+    def run_locally(self, *args, mode="json"):
+        """Invoke the CLI in-process for instrumented normalization failures."""
+        stdout, stderr = StringIO(), StringIO()
+        flags = ["--json", "--non-interactive"] if mode == "json" else []
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = run_command([
+                "clean", *flags, str(self.source), *args,
+            ])
+        return subprocess.CompletedProcess([], code, stdout.getvalue(), stderr.getvalue())
+
+    def assert_fault_rejected(self, original, reason):
+        for args in ((), ("--out", str(self.root / "copy.md"))):
+            run = self.run_locally(*args)
+            self.result(run, 1, "failed", changed=None, published=False, verified=False)
+            self.assertIn(reason, run.stderr)
+            self.assertFalse((self.root / "copy.md").exists())
+            self.assertEqual(self.source.read_bytes(), original)
+
+    def test_nfc_and_ligature_edits_require_rule_specific_replacements(self):
+        original = self.write("Latin cafe\u0301, A\u030a\u0301 and Ａ\u0301. Expand ﬁ alongside æ.\n")
+        copy = self.root / "copy.md"
+        control = self.run_locally("--out", str(copy))
+        self.result(control, 0, "completed", changed=True, published=True, verified=True)
+        self.assertEqual(copy.read_bytes(), "Latin café, Ǻ and Ａ\u0301. Expand fi alongside æ.\n".encode())
+        copy.unlink()
+
+        for rule, generator, before, after in (
+            ("nfc", "_latin_nfc_changes", "Ａ\u0301", "Á"),
+            ("nfc", "_latin_nfc_changes", "e\u0301", "e"),
+            ("nfc", "_latin_nfc_changes", "A\u030a", "Å"),
+            ("ligature", "_ligature_changes", "ﬁ", "fl"),
+            ("ligature", "_ligature_changes", "æ", "ae"),
+        ):
+            with self.subTest(rule=rule, before=before), patch.object(
+                postprocess, generator,
+                side_effect=lambda span: [(span.index(before), span.index(before) + len(before), after)]
+                if before in span else [],
+            ):
+                self.assert_fault_rejected(original, f"invalid {rule} replacement")
+
+    def test_padding_edits_require_paired_runs_and_terminal_notice(self):
+        payload = "archive.example 2031-01-20T00:00 UTC"
+        middle = f"\0\0{payload}\0\0"
+        notice = f"This content downloaded from\n{middle}\nAll use subject to https://about.jstor.org/terms"
+        original = self.write(notice)
+        copy = self.root / "copy.md"
+        control = self.run_locally("--out", str(copy))
+        report = self.result(control, 0, "completed", changed=True, published=True, verified=True)
+        self.assertEqual(report["counts"], {"padding": 1})
+        self.assertEqual(copy.read_bytes(), notice.replace(middle, payload).encode())
+        self.assertEqual(self.source.read_bytes(), original)
+        copy.unlink()
+
+        unequal = middle[:-1]
+        for original, before, reason in (
+            (notice.replace(middle, unequal), unequal, "protected bytes"),
+            (middle, middle, "exceeds verified padding"),
+            (notice + "\n\nMore prose", middle, "protected bytes"),
+            (notice.replace("UTC", "GMT"), middle.replace("UTC", "GMT"), "protected bytes"),
+        ):
+            with self.subTest(original=original):
+                self.check_padding_fault(original, before, before.strip("\0"), reason)
+
+    def check_padding_fault(self, original, before, after, reason, page=None):
+        data = self.write(original)
+        start = original.index(before)
+        edit = postprocess.Edit("padding", start, before, after, original[:start].count("\n") + 1, page)
+
+        def wrong_padding(lines):
+            return [edit] if any(line.start == start and line.text == before for line in lines) else []
+
+        with patch.object(postprocess, "_padding_edits", side_effect=wrong_padding):
+            self.assert_fault_rejected(data, reason)
+
+    def test_padding_pass_preserves_markers_hard_breaks_and_notice_payload(self):
+        original = (
+            "<!-- page: 7 -->\n\nHard break.  \n\n"
+            "This content downloaded from\n"
+            "\0\0archive.example 2031-01-20T00:00 UTC\0\0\n"
+            "All use subject to https://about.jstor.org/terms"
+        )
+        for before, after, reason in (
+            ("<!-- page: 7 -->", "<!-- page: 8 -->", "page markers"),
+            ("Hard break.  ", "Hard break. ", "hard breaks"),
+            ("\0\0archive.example 2031-01-20T00:00 UTC\0\0",
+             "changed.example 2031-01-20T00:00 UTC", "protected bytes"),
+        ):
+            with self.subTest(reason=reason):
+                self.check_padding_fault(original, before, after, reason, page=7)
+
+    def test_clean_reads_physical_markers_from_installed_extract(self):
+        pdf_path = self.root / "paper.pdf"
+        with pymupdf.open() as document:
+            document.new_page().insert_text((72, 72), "First page of the research paper.")
+            document.new_page().insert_text((72, 72), "Second page contains an effi¬ ciency split for audit.")
+            document.save(pdf_path)
+
+        name = "pdfextractor.exe" if os.name == "nt" else "pdfextractor"
+        extract = subprocess.run(
+            [str(Path(sysconfig.get_path("scripts")) / name), "extract", "--json", "--non-interactive", pdf_path.name],
+            cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=20,
+            env={**os.environ, "NO_COLOR": "1", "PYTHONIOENCODING": "utf-8"},
+        )
+        self.assertEqual(extract.returncode, 0, extract.stderr)
+        [produced] = json.loads(extract.stdout)["results"]
+        self.assertEqual(produced["total_pages"], 2)
+        self.assertEqual(self.root / produced["destination"], self.source)
+        original = self.source.read_bytes()
+        report = self.result(self.cli(), 0, "planned", changed=False, published=False, verified=True)
+        self.assertEqual(report["coverage"]["pages_examined"], 2)
+        [finding] = [item for item in report["findings"] if item["rule"] == "suspicious_split"]
+        self.assertEqual(finding["page"], 2)
+        preview = self.cli(mode="text")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("pages_examined=2", preview.stdout)
+        self.assertIn(f"page 2, line {finding['line']} (prose, 1): Possible word split remains.", preview.stdout)
+        self.assertEqual(self.source.read_bytes(), original)

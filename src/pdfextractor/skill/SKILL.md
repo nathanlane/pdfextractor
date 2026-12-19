@@ -1,6 +1,6 @@
 ---
 name: pdfextractor
-description: Inspect research PDFs, extract embedded text locally, clean extracted Markdown, or run explicitly authorized OCR with PDFExtractor. Use for text coverage, scanned papers, PDF page ranges, Markdown or plain-text extraction, interpreting OCR reports, and reviewing transcription fidelity on request. Use other workflows for reviewing paper content, editorial rewriting, or ingesting documents into an index.
+description: Inspect research PDFs, extract embedded text locally, clean extracted Markdown, or run explicitly authorized OCR with PDFExtractor. Use for text coverage, scanned papers, PDF page ranges, Markdown or plain-text extraction, interpreting OCR reports, and reviewing transcription fidelity on request. Use other workflows for reviewing paper content, arbitrary Markdown editing, rewriting unresolved passages, or ingesting documents into an index.
 metadata:
   version: "1.1.1"
   provenance: original
@@ -75,8 +75,12 @@ signed links, or pass them to the CLI.
    --non-interactive` to preview mechanical normalization of one local file.
    To check split words, add `--repair --source paper.pdf` using the original
    local PDF. Choose a fresh destination separate from both inputs.
-2. Check the exit code, `verified`, the planned `destination`, `verified_joins`,
-   PDF coverage and findings. Zero verified joins can be a successful result.
+2. Check the exit code, `verified`, the planned `destination` and findings.
+   For verified repair runs, also check `verified_joins` and PDF coverage.
+   Zero joins can be a successful result. Repair without a source reports
+   `missing_source` for each detected candidate with a known physical page.
+   Candidates without usable page locations receive `missing_markers` or
+   `uncertain_page` findings.
    Explain skips and remaining damage using their reasons and original lines
    and physical pages when available.
 3. For an explicitly requested save, repeat with the same inputs, options

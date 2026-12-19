@@ -107,7 +107,7 @@ def _neighbors(words: list[str]) -> Iterator[tuple[int | None, int | None]]:
 
 def _spelling_evidence(
     text: str, spans: Iterator[tuple[int, int, int | None]],
-) -> tuple[list[Split], Counter, set[str]]:
+) -> tuple[list[tuple[Split, str, str]], Counter, set[str]]:
     """Index intact words and collect splits from the same editable snapshot."""
     candidates = []
     counts = Counter()
@@ -131,7 +131,10 @@ def _spelling_evidence(
             ):
                 splits.append((index, prefix, suffix))
 
-        for word in filter(None, intact):
+        for token, intact_word in zip(tokens, intact):
+            if not intact_word:
+                continue
+            word = token.stem
             if _letter_run(word, latin=True):
                 counts[word.casefold()] += 1
             else:
@@ -141,22 +144,24 @@ def _spelling_evidence(
                     competitors.add(hyphenated.casefold())
 
         neighbors = list(_neighbors(intact))
-        for index, prefix, suffix in splits:
+        for index, lookup_prefix, lookup_suffix in splits:
             before = neighbors[index][0]
             after = neighbors[index + 1][1]
-            candidates.append(Split(
+            split = Split(
                 start + tokens[index].end - 1, start + tokens[index + 1].start,
-                page, prefix, suffix, intact[before] if before is not None else "",
+                page, tokens[index].text[:-1], tokens[index + 1].text,
+                intact[before] if before is not None else "",
                 intact[after] if after is not None else "",
-            ))
+            )
+            candidates.append((split, lookup_prefix, lookup_suffix))
     return candidates, counts, competitors
 
 
 def _intact_word(token: Token) -> str:
     """Find whole words for context, including contractions and other scripts."""
-    word = token.stem
+    word = token.text.strip(_APOSTROPHES)
     parts = word.translate(_WORD_BOUNDARIES).split(" ")
-    return word if all(_letter_run(part) for part in parts) else ""
+    return token.text if all(_letter_run(part) for part in parts) else ""
 
 
 def read_pdf_page(
@@ -210,12 +215,12 @@ def _match(split: Split, page: PdfPage) -> str:
     neighbors = list(_neighbors(intact))
     match = None
     for index, ((left_line, left), (right_line, right)) in enumerate(zip(tokens, tokens[1:])):
-        prefix = left.text.lstrip(_APOSTROPHES)
+        prefix = left.text
         if prefix and prefix[-1] in _DISCRETIONARY + _VISIBLE:
             prefix = prefix[:-1]
         before, after = neighbors[index][0], neighbors[index + 1][1]
         if (
-            prefix != split.left or right.stem != split.right or before is None or after is None
+            prefix != split.left or right.text != split.right or before is None or after is None
             or intact[before] != split.before or intact[after] != split.after
         ):
             continue
@@ -231,7 +236,7 @@ def _match(split: Split, page: PdfPage) -> str:
     first, second = page.lines[left_line], page.lines[right_line]
     if (
         right_line != left_line + 1 or first.text[left.end:].strip()
-        or second.text[:right.start].strip() or not right.text.startswith(split.right)
+        or second.text[:right.start].strip()
         or any(
             not _continuous(page.lines[index], page.lines[index + 1])
             for index in range(before_line, after_line)
@@ -256,13 +261,13 @@ def propose_joins(
     candidates, counts, competitors = _spelling_evidence(text, spans)
     examined = {}
     results = []
-    for split in candidates:
-        count = counts[(split.left + split.right).casefold()]
+    for split, lookup_prefix, lookup_suffix in candidates:
+        count = counts[(lookup_prefix + lookup_suffix).casefold()]
         if split.page is None:
             reason = "uncertain_page" if marked else "missing_markers"
         elif read_page is None:
             reason = "missing_source"
-        elif f"{split.left}-{split.right}".casefold() in competitors:
+        elif f"{lookup_prefix}-{lookup_suffix}".casefold() in competitors:
             reason = "hyphenated_spelling"
         elif count < 3:
             reason = f"intact_count_{count}"

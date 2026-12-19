@@ -210,7 +210,12 @@ class RepairCliTests(unittest.TestCase):
             for i, variant in enumerate(valid, start=1)
         ]
         appendix = "<!-- page: 5 -->\n" + "\n\n".join(f"test of {variant} today" for variant in excluded)
-        self.make_pdf(PDF_LINES, PDF_LINES, PDF_LINES, PDF_LINES.replace("effi", "Effi"), PDF_LINES, PDF_LINES)
+        self.make_pdf(
+            PDF_LINES,
+            lambda page: self.write_pdf_lines(page, ["test of effi", "ciency’s, today"]),
+            PDF_LINES.replace("ciency,", "ciency's,"),
+            PDF_LINES.replace("effi", "Effi"), PDF_LINES, PDF_LINES,
+        )
         self.markdown.write_text(EVIDENCE + "\n\n" + "\n".join(pages) + appendix, encoding="utf-8")
         original = self.markdown.read_text(encoding="utf-8")
         report = self.save(joins=4)
@@ -221,6 +226,33 @@ class RepairCliTests(unittest.TestCase):
             expected = expected.replace(variant, variant.replace("¬", "").replace("\u00ad", "").replace(" ", "").replace("\n", ""), 1)
         self.assertEqual(self.copy.read_bytes(), expected.encode())
 
+    def test_source_agreement_requires_exact_tokens(self):
+        for markdown, source, matches in (
+            ("test of effi¬ ciency, today's", PDF_LINES, False),
+            (SPLIT, "test of effi\nciency, today's", False),
+            ("test of effi¬ ciency's, today", PDF_LINES, False),
+            (SPLIT, "test of effi\nciency's, today", False),
+            ("test today's effi¬ ciency, today", "test today effi\nciency, today", False),
+            ("test today effi¬ ciency, today", "test today's effi\nciency, today", False),
+            ("test of effi¬ ciency, today's", "test of effi\nciency, today’s", False),
+            ("test of 'effi¬ ciency', today", "test of effi\nciency', today", False),
+            ("test of 'effi¬ ciency', today", "test of 'effi\nciency, today", False),
+            ("test of 'effi¬ ciency', today", "test of 'effi\nciency', today", True),
+            ("test of effi¬ ciency, today's", "test of effi\nciency, today's", True),
+            ("café's effi¬ ciency's, findings’", "cafe\u0301's effi\nciency's, ﬁndings’", True),
+            (SPLIT, "test of effi\nciency; today.", True),
+        ):
+            with self.subTest(markdown=markdown, source=source):
+                original = self.markdown_text(markdown)
+                self.make_pdf(lambda page: self.write_pdf_lines(page, source.splitlines()))
+                report = self.save(joins=int(matches))
+                if matches:
+                    self.assertEqual(self.copy.read_bytes(), original.replace("¬ ".encode(), b"", 1))
+                else:
+                    self.assertEqual(report["counts"]["pdf_disagreement"], 1)
+                    self.assertEqual(self.copy.read_bytes(), original)
+                self.copy.unlink()
+
     def test_frozen_spelling_thresholds_and_hyphenated_competitor(self):
         self.make_pdf(PDF_LINES)
         for words, reason in (
@@ -228,6 +260,7 @@ class RepairCliTests(unittest.TestCase):
             ("Efficiency and EFFICIENCY’S.", "intact_count_2"),
             ("Efficiency, EFFICIENCY and efficiency. Effi-ciency’s.", "hyphenated_spelling"),
             ("Efficiency, EFFICIENCY and efficiency. Self-efficiency.", None),
+            ("Efficiency's, EFFICIENCY’S and efficiency.", None),
         ):
             with self.subTest(words=words):
                 original = self.markdown_text(
@@ -394,6 +427,39 @@ class RepairCliTests(unittest.TestCase):
                 report = self.report(self.run_locally(), joins=int(case == "control"))
                 if case != "control":
                     self.assertEqual(report["counts"]["pdf_ambiguous_layout"], 1)
+
+    def test_other_block_overlap_alone_vetoes_join(self):
+        original = self.markdown_text()
+
+        def interleaving_block(page):
+            page.insert_text((72, 72), PDF_LINES)
+            page.insert_text((110, 76), "overlap")
+
+        self.make_pdf(interleaving_block)
+        with pdf.open_pdf(self.source) as document:
+            first, second, other = word_join.read_pdf_page(document[0], lambda text: text).lines
+        self.assertEqual((first.text, second.text), tuple(PDF_LINES.splitlines()))
+        self.assertEqual(first.block, second.block)
+        self.assertNotEqual(first.block, other.block)
+        self.assertTrue(first.horizontal and second.horizontal)
+        height = max(first.height, second.height)
+        self.assertLessEqual(abs(first.left - second.left), height)
+        self.assertGreater(second.baseline, first.baseline)
+        self.assertLessEqual(second.baseline - first.baseline, 2 * height)
+        self.assertLess(max(first.left, second.left), min(first.right, second.right))
+        self.assertLess(first.baseline, other.baseline)
+        self.assertLess(other.baseline, second.baseline)
+        self.assertLess(other.left, max(first.right, second.right))
+        self.assertGreater(other.right, min(first.left, second.left))
+
+        vetoed = self.save()
+        self.assertEqual(vetoed["counts"]["pdf_ambiguous_layout"], 1)
+        self.assertEqual(self.copy.read_bytes(), original)
+        self.copy.unlink()
+
+        self.make_pdf(PDF_LINES)
+        self.save(joins=1)
+        self.assertEqual(self.copy.read_bytes(), original.replace("¬ ".encode(), b""))
 
     def test_zero_joins_coverage_locations_and_redaction(self):
         sentinel = "PRIVATE-CANDIDATE-CONTEXT"

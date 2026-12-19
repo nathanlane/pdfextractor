@@ -271,13 +271,13 @@ def clean(
     if json_output:
         typer.echo(json.dumps({"results": [asdict(report)]}))
     else:
-        _echo_clean_report(report)
+        _echo_clean_report(report, repair=repair)
     if report.error is not None:
         typer.echo(report.error, err=True)
         raise typer.Exit(1)
 
 
-def _echo_clean_report(report: CleanReport) -> None:
+def _echo_clean_report(report: CleanReport, *, repair: bool) -> None:
     changed = "unknown" if report.changed is None else str(report.changed).lower()
     typer.echo(
         f"{report.input}: {report.status}, changed={changed}, "
@@ -286,7 +286,8 @@ def _echo_clean_report(report: CleanReport) -> None:
     if report.destination is not None:
         typer.echo(f"Destination: {report.destination}")
     if report.verified:
-        typer.echo(f"Verified joins: {report.verified_joins}")
+        if repair:
+            typer.echo(f"Verified joins: {report.verified_joins}")
         typer.echo("Coverage: " + ", ".join(f"{rule}={count}" for rule, count in report.coverage.items()))
         if not report.coverage["pages_examined"]:
             typer.echo("No page markers. Locations use original lines.")
