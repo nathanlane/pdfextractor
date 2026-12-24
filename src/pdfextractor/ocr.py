@@ -12,7 +12,9 @@ import re
 import tempfile
 import time
 
-from openai import APIStatusError, OpenAI, OpenAIError
+from openai import (
+    APIStatusError, BadRequestError, NotFoundError, OpenAI, OpenAIError, UnprocessableEntityError,
+)
 from openai.types.chat import ChatCompletion
 import pymupdf
 
@@ -36,6 +38,9 @@ DEFAULT_PROMPT = (
     "text as [illegible]. Return only the transcription, with no commentary or enclosing code "
     "fence. Return empty text for an entirely blank page."
 )
+# Stops runaway replies. The longest real page in testing used 20,033 tokens,
+# including hidden reasoning, so a lower limit risks cutting off dense pages.
+MAX_OUTPUT_TOKENS = 65_536
 PAGE_OUTCOMES = ("transcribed", "verified_blank", "failed", "unattempted")
 DIAGNOSTIC_ID = re.compile(
     r"(?:gen-|chatcmpl-|req[-_])([A-Za-z0-9][A-Za-z0-9_-]{0,95})"
@@ -526,16 +531,23 @@ def transcribe_ocr_page(
             raise OCRError(f"Could not render the page as a PNG for {label}.") from None
         attachment = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}
     private = (client.api_key, prompt, encoded)
+    request = {
+        "model": settings.model,
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": prompt}, attachment],
+        }],
+        "extra_body": extra_body,
+    }
     request_context = _OCR_REQUEST.set(True)
     try:
-        response = client.chat.completions.create(
-            model=settings.model,
-            messages=[{
-                "role": "user",
-                "content": [{"type": "text", "text": prompt}, attachment],
-            }],
-            extra_body=extra_body,
-        )
+        try:
+            response = client.chat.completions.create(
+                **request, temperature=0, max_tokens=MAX_OUTPUT_TOKENS,
+            )
+        except (BadRequestError, NotFoundError, UnprocessableEntityError):
+            # Some models reject a limit above their own. Without it, theirs still applies.
+            response = client.chat.completions.create(**request)
     except APIStatusError as error:
         metadata = _status_error_ids(error, private)
         status = error.status_code
@@ -543,6 +555,12 @@ def transcribe_ocr_page(
             category, description = "authentication", f"{label} rejected the API credential."
         elif status == 429:
             category, description = "rate_limit", f"{label} rate-limited the OCR request."
+        elif status == 403:
+            category = "provider_error"
+            description = (
+                f"{label} denied the OCR request. The API key may have reached its limit or "
+                "lack permission, or the content may have been blocked."
+            )
         else:
             category, description = "provider_error", f"{label} could not complete the OCR request."
         raise OCRError(description, category, http_status=status, **metadata) from None

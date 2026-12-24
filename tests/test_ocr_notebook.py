@@ -657,6 +657,7 @@ assert len(posts) == 6
 for request in posts:
     body = request["body"]
     _, attachment = body["messages"][0]["content"]
+    assert (body["temperature"], body["max_tokens"]) == (0, 65_536)
     if provider == "openrouter":
         assert attachment["type"] == "file" and body["plugins"][0]["pdf"]["engine"] == "native"
     else:

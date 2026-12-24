@@ -564,6 +564,14 @@ page progress on stderr. Both providers must return a normal, usable
 completion. An empty response is accepted only for an independently verified
 blank page.
 
+Each page is first requested with temperature 0 and at most 65,536 output
+tokens, which include any hidden reasoning. The limit stops runaway replies and
+sits well above the longest page seen in testing, about 20,000 tokens.
+Temperature 0 does not guarantee identical transcriptions. If the provider
+answers with HTTP 400, 404 or 422, the page is requested again without either
+setting, and only the model's own limit applies. The SDK can retry either
+request after a temporary failure, so the limit does not cap the cost of a page.
+
 ### Read the OCR report
 
 After OCR, the CLI, terminal menu and notebook report each PDF and the batch.
@@ -588,7 +596,7 @@ why processing stopped.
 | Failure category | Meaning |
 | --- | --- |
 | `empty_response` | The provider returned no usable text and the independent blank check could not verify a blank page. |
-| `incomplete_response` | The provider stopped at its length limit. |
+| `incomplete_response` | The reply reached the output limit of the request or the model. |
 | `refusal` | The provider filtered the response or returned an explicit refusal. |
 | `authentication` | HTTP 401 rejected the credential and stopped further page processing. |
 | `rate_limit` | The request still returned HTTP 429 after SDK retries. |

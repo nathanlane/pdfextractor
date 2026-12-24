@@ -173,6 +173,8 @@ class OCRDiagnosticsTests(OCRCliFixture, unittest.TestCase):
                 result, = json.loads(run.stdout)["results"]
                 failure, = result["failures"]
                 self.assertNotIn("private provider body", run.stdout + run.stderr)
+                if status == 403:
+                    self.assertIn("API key may have reached its limit", failure["description"])
                 self.assertEqual(diagnostics(failure), {
                     "page": 1, "category": category, "description": result["error"],
                     "http_status": status, **expected_ids,
@@ -189,6 +191,43 @@ class OCRDiagnosticsTests(OCRCliFixture, unittest.TestCase):
                 else:
                     self.assertEqual(result["unattempted_ranges"], [])
                     self.assertEqual(len(self.uploads()), attempts + 1)
+
+    def test_rejected_sampling_limits_are_dropped_for_one_more_attempt(self):
+        pdf = self.pdf("One page")
+        accepted = {"status": 200, "body": {**completion(), "usage": {"cost": 0.25, "estimated_cost": 0.25}}}
+        for provider, status in (("openrouter", 400), ("openrouter", 404), ("deepinfra", 422)):
+            rejected = {"status": status, "body": {"error": {"message": "private provider body"}}}
+            with self.subTest(provider=provider, status=status):
+                run = self.diagnose(pdf, provider=provider, responses=[rejected, accepted])
+                self.assertEqual(run.returncode, 0, run.stderr)
+                result, = json.loads(run.stdout)["results"]
+                self.assertEqual(result["status"], "completed")
+                page, = result["page_usage"]
+                self.assertEqual(page["usage"]["cost"], "0.25")
+                self.assertTrue(page["uncertain_spend"])
+                first, second = (upload["body"] for upload in self.uploads())
+                self.assertEqual((first.pop("temperature"), first.pop("max_tokens")), (0, 65_536))
+                self.assertEqual(second, first)
+
+                run = self.diagnose(pdf, provider=provider, responses=[rejected] * 2)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                failure, = json.loads(run.stdout)["results"][0]["failures"]
+                self.assertEqual((failure["category"], failure["http_status"]), ("provider_error", status))
+                self.assertEqual(len(self.uploads()), 2)
+                self.assertNotIn("private provider body", run.stdout + run.stderr)
+
+    def test_truncated_reply_after_a_charged_rejection_fails_with_both_costs(self):
+        rejected = {"status": 400, "body": {"error": {"message": "Rejected"}, "usage": {"cost": 0.10}}}
+        truncated = {"status": 200, "body": {**completion(finish_reason="length"), "usage": {"cost": 0.25}}}
+        run = self.diagnose(self.pdf("One page"), responses=[rejected, truncated])
+        self.assertEqual(run.returncode, 1, run.stderr)
+        result, = json.loads(run.stdout)["results"]
+        failure, = result["failures"]
+        self.assertEqual(failure["category"], "incomplete_response")
+        page, = result["page_usage"]
+        self.assertEqual(page["usage"]["cost"], "0.35")
+        self.assertFalse(page["uncertain_spend"])
+        self.assertEqual(len(self.uploads()), 2)
 
     def test_transport_failures_keep_sdk_retry_bound_and_omit_missing_metadata(self):
         pdf = self.pdf("One page")

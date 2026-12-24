@@ -188,6 +188,23 @@ class ExtractCliTests(unittest.TestCase):
         self.assertEqual([line.rstrip() for line in lines], [BODY, "", "Next physical page."])
         self.assertEqual(list(output_dir.glob("*.txt")), [])
 
+    def test_damaged_page_tree_fails_alone_in_a_batch(self):
+        self.write_pdf("good.pdf", BODY)
+        with pymupdf.open(self.write_pdf("source.pdf", BODY)) as document:
+            root = int(document.xref_get_key(document.pdf_catalog(), "Pages")[1].split()[0])
+            document.xref_set_key(root, "Kids", "[null]")
+            document.save(self.inputs / "damaged.pdf")
+
+        run = self.run_cli("damaged.pdf", "good.pdf")
+
+        self.assertEqual(run.returncode, 1, run.stderr)
+        damaged, good = json.loads(run.stdout)["results"]
+        self.assertEqual(damaged["status"], "failed")
+        self.assertIn("page tree", damaged["error"])
+        self.assertEqual(good["status"], "completed")
+        self.assertIn(BODY, (self.inputs / "good.md").read_text(encoding="utf-8"))
+        self.assertFalse((self.inputs / "damaged.md").exists())
+
     def test_range_too_large_for_one_readable_pdf_rejects_entire_batch(self):
         ten = self.write_pdf("ten.pdf", *([BODY] * 10))
         five = self.write_pdf("five.pdf", *([BODY] * 5))

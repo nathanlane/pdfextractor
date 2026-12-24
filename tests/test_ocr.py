@@ -546,6 +546,38 @@ class OpenRouterCliTests(OCRCliFixture, unittest.TestCase):
         self.assertIn("Batch documents: 1 completed, 0 partial, 1 failed, 1 skipped.", text.stdout)
         self.assertIn("Page counts unavailable.", text.stdout)
 
+    def test_damaged_page_tree_keeps_the_report_of_paid_pages(self):
+        first = self.pdf("FIRST", name="first")
+        later = self.pdf("LATER", name="later")
+        damaged = self.root / "damaged.pdf"
+        paid = {**completion(), "usage": {"cost": 0.25}}
+        # The second file claims two pages but holds one, which is transcribed.
+        for key, value, status, uploads in (("Kids", "[null]", "failed", 2), ("Count", "2", "partial", 3)):
+            with self.subTest(key=key):
+                with pymupdf.open(first) as document:
+                    root = int(document.xref_get_key(document.pdf_catalog(), "Pages")[1].split()[0])
+                    document.xref_set_key(root, key, value)
+                    document.save(damaged)
+                saved_report = self.root / f"{key}.json"
+
+                run = self.ocr(
+                    "--yes", "--overwrite", "--save-report", saved_report, first, damaged, later,
+                    responses=[
+                        {"status": 200, "body": {**paid, "id": f"gen-{number}"}}
+                        for number in range(uploads)
+                    ],
+                )
+
+                self.assertEqual(run.returncode, 1, run.stderr)
+                report = json.loads(run.stdout)
+                self.assertEqual(
+                    [result["status"] for result in report["results"]], ["completed", status, "completed"],
+                )
+                costs = [page["usage"]["cost"] for result in report["results"] for page in result["page_usage"]]
+                self.assertEqual(costs, ["0.25"] * uploads)
+                self.assertEqual(json.loads(saved_report.read_text(encoding="utf-8")), report)
+                self.assertEqual(len(self.uploads()), uploads)
+
     def test_fresh_profile_uses_hydrogen_with_the_native_parser(self):
         pdf = self.pdf("FRESH PROFILE")
         catalogue = json.dumps({"data": [{
@@ -647,6 +679,7 @@ class OpenRouterCliTests(OCRCliFixture, unittest.TestCase):
         self.assertEqual(body["model"], MODEL)
         self.assertEqual(body["plugins"], [{"id": "file-parser", "pdf": {"engine": "native"}}])
         self.assertEqual(body["provider"], {"allow_fallbacks": False})
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0, 65_536))
         prompt, attachment = body["messages"][0]["content"]
         for item in ("wording", "numbers", "citations", "footnotes", "headings", "tables"):
             self.assertIn(item, prompt["text"])
@@ -1408,6 +1441,7 @@ class DeepInfraCliTests(OCRCliFixture, unittest.TestCase):
         self.assertEqual(body["model"], MODEL)
         self.assertNotIn("plugins", body)
         self.assertNotIn("provider", body)
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0, 65_536))
         message, = body["messages"]
         prompt_part, image_part = message["content"]
         self.assertEqual(prompt_part, {"type": "text", "text": "Preserve every mathematical symbol.\n"})

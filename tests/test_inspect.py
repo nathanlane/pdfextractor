@@ -203,6 +203,23 @@ class InspectCliTests(unittest.TestCase):
         self.assertEqual(scan["empty_pages"], [1])
         self.assertEqual({path.name: path.read_bytes() for path in self.inputs.iterdir()}, before)
 
+    def test_damaged_page_tree_fails_alone_in_a_batch(self):
+        self.write_pdf("good.pdf", DIGITAL_TEXT)
+        for key, value, error in (("Kids", "[null]", "page tree"), ("Count", "2", "not in document")):
+            with self.subTest(key=key):
+                with pymupdf.open(self.inputs / "good.pdf") as document:
+                    root = int(document.xref_get_key(document.pdf_catalog(), "Pages")[1].split()[0])
+                    document.xref_set_key(root, key, value)
+                    document.save(self.inputs / "damaged.pdf")
+
+                run = self.run_cli("inspect", "--json", "damaged.pdf", "good.pdf")
+
+                self.assertEqual(run.returncode, 1, run.stderr)
+                damaged, good = json.loads(run.stdout)["results"]
+                self.assertEqual(damaged["status"], "failed")
+                self.assertIn(error, damaged["error"])
+                self.assertEqual(good["status"], "completed")
+
     def test_range_too_large_for_one_readable_pdf_rejects_entire_batch(self):
         self.write_pdf("ten.pdf", *([None] * 10))
         self.write_pdf("five.pdf", *([None] * 5))

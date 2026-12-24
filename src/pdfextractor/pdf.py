@@ -10,7 +10,9 @@ import pymupdf
 
 
 SPARSE_CHARACTER_LIMIT = 50
-PDF_READ_ERRORS = (OSError, RuntimeError)
+# MuPDF raises its own errors for some damaged pages. They are not RuntimeErrors.
+# PyMuPDF raises IndexError when a page tree holds fewer pages than it claims.
+PDF_READ_ERRORS = (OSError, RuntimeError, pymupdf.mupdf.FzErrorBase, IndexError)
 TEXT_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 # Clear TEXT_CID_FOR_UNKNOWN_UNICODE for coverage so unmapped glyphs surface as U+FFFD
 # with unchanged per-glyph counts, while extraction continues to use TEXT_DICT_FLAGS.

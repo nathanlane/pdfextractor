@@ -1157,9 +1157,9 @@ def clean_markdown(
 
         @cache
         def read_page(number: int) -> word_join.PdfPage | None:
-            if not 1 <= number <= len(document):
-                return None
             try:
+                if not 1 <= number <= len(document):
+                    return None
                 return word_join.read_pdf_page(document[number - 1], _comparison_key)
             except pdf.PDF_READ_ERRORS:
                 raise ValueError(f"Could not read source PDF page {number}.") from None

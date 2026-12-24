@@ -538,6 +538,18 @@ class RepairCliTests(unittest.TestCase):
                         self.assertEqual(self.copy.read_bytes(), original.replace("¬ ".encode(), b"", 1))
                         self.copy.unlink()
 
+    def test_source_with_an_invalid_page_count_fails_with_a_report(self):
+        original = self.markdown_text()
+        self.make_pdf(*[PDF_LINES] * 12)
+        # PyMuPDF will not save this count, so replace it with one of equal length.
+        self.source.write_bytes(self.source.read_bytes().replace(b"/Count 12", b"/Count -2"))
+
+        run = self.cli()
+
+        self.report(run, code=1, status="failed")
+        self.assertIn("Could not read source PDF page", run.stderr)
+        self.assertEqual(self.markdown.read_bytes(), original)
+
     def test_verifier_rejects_proposed_deletion_inside_protected_text(self):
         original = self.markdown_text("`" + SPLIT + "`")
         self.make_pdf(PDF_LINES)
